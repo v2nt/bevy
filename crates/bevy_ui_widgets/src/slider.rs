@@ -264,11 +264,15 @@ pub struct SliderDragState {
 
     /// The value of the slider when dragging started.
     offset: f32,
+    /// The value requested by the current track press, if any.
+    ///
+    /// [`SliderValue`] may not have been updated to this value yet when dragging starts.
+    pressed_value: Option<f32>,
 }
 
 pub(crate) fn slider_on_pointer_down(
     mut press: On<PointerPress>,
-    q_slider: Query<(
+    mut q_slider: Query<(
         Entity,
         &Slider,
         &SliderValue,
@@ -278,6 +282,7 @@ pub(crate) fn slider_on_pointer_down(
         &ComputedNode,
         &ComputedUiRenderTargetInfo,
         &UiGlobalTransform,
+        &mut SliderDragState,
         Has<InteractionDisabled>,
     )>,
     q_thumb: Query<&ComputedNode, With<SliderThumb>>,
@@ -301,8 +306,9 @@ pub(crate) fn slider_on_pointer_down(
         node,
         node_target,
         transform,
+        mut drag,
         disabled,
-    )) = q_slider.get(press.entity)
+    )) = q_slider.get_mut(press.entity)
     {
         // Track click
         press.propagate(false);
@@ -377,6 +383,8 @@ pub(crate) fn slider_on_pointer_down(
                 .unwrap_or(click_val),
         });
 
+        drag.pressed_value = Some(new_value);
+
         commands.trigger(ValueChange {
             source: press.entity,
             value: new_value,
@@ -398,9 +406,12 @@ pub(crate) fn slider_on_drag_start(
     }
     if let Ok((value, mut drag, disabled)) = q_slider.get_mut(drag_start.entity) {
         drag_start.propagate(false);
+        let pressed_value = drag.pressed_value.take();
         if !disabled {
             drag.dragging = true;
-            drag.offset = value.0;
+            // If this drag began with a track press, continue from the value it requested, as
+            // the app may not have applied it to `SliderValue` yet.
+            drag.offset = pressed_value.unwrap_or(value.0);
             capture_map.capture(
                 drag_start.pointer.id,
                 drag_start.entity,
@@ -567,14 +578,26 @@ fn emit_slider_drag_value_change(
 
 fn slider_on_pointer_up(
     mut release: On<PointerRelease>,
-    mut q_slider: Query<(Entity, Has<InteractionDisabled>, Has<Pressed>), With<Slider>>,
+    mut q_slider: Query<
+        (
+            Entity,
+            &mut SliderDragState,
+            Has<InteractionDisabled>,
+            Has<Pressed>,
+        ),
+        With<Slider>,
+    >,
     mut commands: Commands,
 ) {
     if release.button != PointerButton::Primary {
         return;
     }
-    if let Ok((slider, disabled, pressed)) = q_slider.get_mut(release.entity) {
+    if let Ok((slider, mut drag, disabled, pressed)) = q_slider.get_mut(release.entity) {
         release.propagate(false);
+        // Avoid triggering change detection when there is nothing to clear.
+        if drag.pressed_value.is_some() {
+            drag.pressed_value = None;
+        }
         if !disabled && pressed {
             commands.entity(slider).remove::<Pressed>();
         }
@@ -583,11 +606,23 @@ fn slider_on_pointer_up(
 
 fn slider_on_pointer_cancel(
     mut release: On<PointerCancel>,
-    mut q_slider: Query<(Entity, Has<InteractionDisabled>, Has<Pressed>), With<Slider>>,
+    mut q_slider: Query<
+        (
+            Entity,
+            &mut SliderDragState,
+            Has<InteractionDisabled>,
+            Has<Pressed>,
+        ),
+        With<Slider>,
+    >,
     mut commands: Commands,
 ) {
-    if let Ok((slider, disabled, pressed)) = q_slider.get_mut(release.entity) {
+    if let Ok((slider, mut drag, disabled, pressed)) = q_slider.get_mut(release.entity) {
         release.propagate(false);
+        // Avoid triggering change detection when there is nothing to clear.
+        if drag.pressed_value.is_some() {
+            drag.pressed_value = None;
+        }
         if !disabled && pressed {
             commands.entity(slider).remove::<Pressed>();
         }
@@ -778,7 +813,7 @@ impl Plugin for SliderPlugin {
 mod tests {
     use super::*;
     use bevy_camera::NormalizedRenderTarget;
-    use bevy_ecs::hierarchy::ChildOf;
+    use bevy_ecs::{hierarchy::ChildOf, resource::Resource};
     use bevy_input::keyboard::Key;
     use bevy_input::InputPlugin;
     use bevy_input_focus::{
@@ -874,6 +909,138 @@ mod tests {
             .expect("slider should capture the pointer on drag start");
 
         assert_eq!(captured_entity, slider);
+    }
+
+    #[derive(Resource, Default)]
+    struct RequestedValues(Vec<f32>);
+
+    /// Builds a slider app where, unlike [`slider_app`], a `ValueChange` is only recorded and is
+    /// never written back to [`SliderValue`], like an app which updates it later in the frame.
+    fn deferred_slider_app(track_click: TrackClick) -> (App, Entity) {
+        let mut app = App::new();
+        app.add_plugins(SliderPlugin)
+            .init_resource::<PointerCaptureMap>()
+            .init_resource::<UiScale>()
+            .init_resource::<RequestedValues>()
+            .add_observer(
+                |change: On<ValueChange<f32>>, mut requested: ResMut<RequestedValues>| {
+                    requested.0.push(change.value);
+                },
+            );
+        let slider = app
+            .world_mut()
+            .spawn((
+                Slider {
+                    track_click,
+                    ..Default::default()
+                },
+                SliderValue(50.0),
+                SliderRange::new(0.0, 100.0),
+                SliderStep(10.0),
+                ComputedNode {
+                    size: Vec2::new(100.0, 10.0),
+                    ..Default::default()
+                },
+                ComputedUiRenderTargetInfo::default(),
+                UiGlobalTransform::default(),
+            ))
+            .id();
+        (app, slider)
+    }
+
+    fn pointer_at(x: f32) -> Pointer {
+        Pointer::new(
+            PointerId::Mouse,
+            Location {
+                target: NormalizedRenderTarget::None {
+                    width: 0,
+                    height: 0,
+                },
+                position: Vec2::new(x, 0.0),
+            },
+        )
+    }
+
+    fn hit() -> HitData {
+        HitData::new(Entity::PLACEHOLDER, 0.0, None, None)
+    }
+
+    fn press(app: &mut App, entity: Entity, x: f32) {
+        app.world_mut().trigger(PointerPress {
+            entity,
+            pointer: pointer_at(x),
+            button: PointerButton::Primary,
+            hit: hit(),
+            count: 1,
+        });
+        app.world_mut().flush();
+    }
+
+    fn release(app: &mut App, entity: Entity, x: f32) {
+        app.world_mut().trigger(PointerRelease {
+            entity,
+            pointer: pointer_at(x),
+            button: PointerButton::Primary,
+            hit: hit(),
+        });
+        app.world_mut().flush();
+    }
+
+    /// Starts a drag at `x` and moves the pointer horizontally by `distance`.
+    fn drag(app: &mut App, entity: Entity, x: f32, distance: f32) {
+        app.world_mut().trigger(PointerDragStart {
+            entity,
+            pointer: pointer_at(x),
+            button: PointerButton::Primary,
+            hit: hit(),
+        });
+        app.world_mut().trigger(PointerDrag {
+            entity,
+            pointer: pointer_at(x + distance),
+            button: PointerButton::Primary,
+            distance: Vec2::new(distance, 0.0),
+            delta: Vec2::new(distance, 0.0),
+        });
+        app.world_mut().flush();
+    }
+
+    /// The node is centered on the origin, so `x = 30` is at 80% of the track.
+    #[test]
+    fn drag_after_snap_follows_pointer_before_value_is_updated() {
+        let (mut app, slider) = deferred_slider_app(TrackClick::Snap);
+
+        press(&mut app, slider, 30.0);
+        drag(&mut app, slider, 30.0, 10.0);
+
+        assert_eq!(app.world().resource::<RequestedValues>().0, [80.0, 90.0]);
+    }
+
+    #[test]
+    fn drag_after_step_continues_from_stepped_value() {
+        let (mut app, slider) = deferred_slider_app(TrackClick::Step);
+
+        press(&mut app, slider, 30.0);
+        drag(&mut app, slider, 30.0, 10.0);
+
+        assert_eq!(app.world().resource::<RequestedValues>().0, [60.0, 70.0]);
+    }
+
+    /// A press which did not turn into a drag must not affect a later drag of the thumb.
+    #[test]
+    fn released_press_does_not_affect_next_thumb_drag() {
+        let (mut app, slider) = deferred_slider_app(TrackClick::Snap);
+        let thumb = app
+            .world_mut()
+            .spawn((SliderThumb, ComputedNode::default(), ChildOf(slider)))
+            .id();
+
+        press(&mut app, slider, 30.0);
+        release(&mut app, slider, 30.0);
+        app.world_mut().entity_mut(slider).insert(SliderValue(20.0));
+        press(&mut app, thumb, -30.0);
+        drag(&mut app, slider, -30.0, 10.0);
+
+        assert_eq!(app.world().resource::<RequestedValues>().0, [80.0, 30.0]);
     }
 
     fn press_key(app: &mut App, key_code: KeyCode, logical_key: Key, window: Entity) {

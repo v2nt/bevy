@@ -1,4 +1,4 @@
-use bevy_app::{Plugin, PreUpdate};
+use bevy_app::{Plugin, PostUpdate};
 use bevy_color::{Color, Hsla, Okhsla};
 use bevy_ecs::{
     change_detection::DetectChangesMut,
@@ -11,14 +11,14 @@ use bevy_ecs::{
     system::Query,
 };
 use bevy_log::warn_once;
-use bevy_picking::{cursor::EntityCursor, PickingSystems};
+use bevy_picking::cursor::EntityCursor;
 use bevy_reflect::std_traits::ReflectDefault;
 use bevy_reflect::Reflect;
 use bevy_scene::prelude::*;
 use bevy_ui::{
     percent, px, BackgroundGradient, BorderColor, BorderRadius, ColorStop, ComputedNode, Display,
     Gradient, GridPlacement, InterpolationColorSpace, LinearGradient, Node, Outline, PositionType,
-    UiRect, UiSystems, UiTransform, Val2,
+    UiRect, UiTransform, Val2,
 };
 use bevy_ui_render::ui_material::MaterialNode;
 use bevy_ui_widgets::{
@@ -31,6 +31,7 @@ use crate::{
     focus::FocusIndicator,
     palette,
     rounded_corners::RoundedCorners,
+    FeathersSystems,
 };
 
 const SLIDER_HEIGHT: f32 = 16.0;
@@ -409,13 +410,77 @@ pub struct ColorSliderPlugin;
 impl Plugin for ColorSliderPlugin {
     fn build(&self, app: &mut bevy_app::App) {
         app.add_systems(
-            PreUpdate,
-            // .after(UiSystems::Focus) can be removed after Interaction is removed.
-            (
-                update_slider_pos.after(UiSystems::Focus),
-                update_track_color,
-            )
-                .in_set(PickingSystems::Last),
+            PostUpdate,
+            // Runs after `Update` so that values set there are displayed in the same frame.
+            (update_slider_pos, update_track_color).in_set(FeathersSystems),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy_app::{App, TaskPoolPlugin, Update};
+    use bevy_asset::{AssetApp, AssetPlugin};
+    use bevy_ecs::system::Commands;
+    use bevy_math::Vec2;
+    use bevy_scene::ScenePlugin;
+
+    const TRACK_WIDTH: f32 = 200.0;
+
+    #[test]
+    fn value_and_color_set_in_update_are_displayed_in_the_same_frame() {
+        let mut app = App::new();
+        app.add_plugins((
+            TaskPoolPlugin::default(),
+            AssetPlugin::default(),
+            ScenePlugin,
+            ColorSliderPlugin,
+        ))
+        .init_asset::<AlphaPatternMaterial>()
+        .init_resource::<crate::alpha_pattern::AlphaPatternResource>();
+        let slider = app
+            .world_mut()
+            .spawn_scene(bsn! {
+                @FeathersColorSlider { @value: 0.0, @channel: ColorChannel::Red }
+            })
+            .unwrap()
+            .id();
+        let mut thumbs = app
+            .world_mut()
+            .query_filtered::<(Entity, &ChildOf), With<ColorSliderThumb>>();
+        let (thumb, thumb_area) = thumbs
+            .single(app.world())
+            .map(|(thumb, parent)| (thumb, parent.parent()))
+            .unwrap();
+        // There is no layout in this test, so the size has to be provided.
+        app.world_mut().entity_mut(thumb_area).insert(ComputedNode {
+            size: Vec2::new(TRACK_WIDTH, SLIDER_HEIGHT),
+            inverse_scale_factor: 1.0,
+            ..Default::default()
+        });
+        app.update();
+
+        let base_color = Color::srgb(0.0, 0.5, 1.0);
+        app.add_systems(Update, move |mut commands: Commands| {
+            commands
+                .entity(slider)
+                .insert((SliderValue(0.75), SliderBaseColor(base_color)));
+        });
+        app.update();
+
+        assert_eq!(
+            app.world().get::<UiTransform>(thumb).unwrap().translation.x,
+            px(0.75 * TRACK_WIDTH - THUMB_SIZE * 0.5)
+        );
+
+        let gradient_ent = app.world().get::<Children>(slider).unwrap()[1];
+        let gradient = app.world().get::<BackgroundGradient>(gradient_ent).unwrap();
+        let [Gradient::Linear(left), Gradient::Linear(_)] = &gradient.0[..] else {
+            panic!("color slider should have two linear gradients");
+        };
+        let (start, middle, _) = ColorChannel::Red.gradient_ends(base_color);
+        assert_eq!(left.stops[0].color, start);
+        assert_eq!(left.stops[2].color, middle);
     }
 }

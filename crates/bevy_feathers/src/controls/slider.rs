@@ -1,6 +1,6 @@
 use core::f32::consts::PI;
 
-use bevy_app::{Plugin, PreUpdate};
+use bevy_app::{Plugin, PostUpdate, PreUpdate};
 use bevy_color::Color;
 use bevy_ecs::{
     change_detection::DetectChanges,
@@ -18,8 +18,10 @@ use bevy_reflect::{prelude::ReflectDefault, Reflect};
 use bevy_scene::prelude::*;
 use bevy_text::{FontSourceTemplate, FontWeight, TextLayout};
 use bevy_ui::{
-    percent, px, widget::Text, AlignItems, BackgroundGradient, ColorStop, Display, FlexDirection,
-    Gradient, InteractionDisabled, InterpolationColorSpace, JustifyContent, LinearGradient, Node,
+    percent, px,
+    widget::{measure_text_system, Text},
+    AlignItems, BackgroundGradient, ColorStop, Display, FlexDirection, Gradient,
+    InteractionDisabled, InterpolationColorSpace, JustifyContent, LinearGradient, Node,
     PositionType, Pressed, UiRect,
 };
 use bevy_ui_widgets::{
@@ -33,7 +35,7 @@ use crate::{
     font_styles::InheritableFont,
     rounded_corners::RoundedCorners,
     theme::{InheritableThemeTextColor, SurfaceLevel, ThemeContext, UiTheme},
-    tokens,
+    tokens, FeathersSystems,
 };
 
 /// A slider widget.
@@ -381,10 +383,59 @@ impl Plugin for SliderPlugin {
                 update_slider_styles,
                 update_slider_styles_remove,
                 update_slider_styles_theme,
-                update_slider_pos,
             )
                 .chain()
                 .in_set(PickingSystems::Last),
         );
+        // Runs after `Update` so that a `SliderValue` set there is displayed in the same frame.
+        app.add_systems(
+            PostUpdate,
+            update_slider_pos
+                .in_set(FeathersSystems)
+                .before(measure_text_system),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy_app::{App, TaskPoolPlugin, Update};
+    use bevy_asset::{AssetApp, AssetPlugin};
+    use bevy_ecs::query::QueryState;
+    use bevy_scene::ScenePlugin;
+
+    #[test]
+    fn value_set_in_update_is_displayed_in_the_same_frame() {
+        let mut app = App::new();
+        app.add_plugins((
+            TaskPoolPlugin::default(),
+            AssetPlugin::default(),
+            ScenePlugin,
+            SliderPlugin,
+        ))
+        .init_asset::<bevy_text::Font>()
+        .init_resource::<UiTheme>();
+        let slider = app
+            .world_mut()
+            .spawn_scene(bsn! { @FeathersSlider { @min: 0.0, @max: 100.0 } })
+            .unwrap()
+            .id();
+        app.update();
+
+        app.add_systems(Update, move |mut commands: Commands| {
+            commands.entity(slider).insert(SliderValue(75.0));
+        });
+        app.update();
+
+        let gradient = app.world().get::<BackgroundGradient>(slider).unwrap();
+        let [Gradient::Linear(linear)] = &gradient.0[..] else {
+            panic!("slider should have a single linear gradient");
+        };
+        assert_eq!(linear.stops[1].point, percent(75));
+        assert_eq!(linear.stops[2].point, percent(75));
+
+        let mut labels: QueryState<&Text, With<SliderValueText>> = app.world_mut().query_filtered();
+        assert_eq!(labels.single(app.world()).unwrap().0, "75");
     }
 }
